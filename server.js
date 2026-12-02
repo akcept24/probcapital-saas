@@ -12,6 +12,9 @@ const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
 const LEADS_FILE = path.join(DATA_DIR, 'leads.jsonl');
 const TG_TOKEN = process.env.TELEGRAM_BOT_TOKEN || '';
 const TG_CHAT = process.env.LEADS_CHAT_ID || '';
+// Telegram API base is env-overridable so the intake harness can point
+// notifications at a local stub (production default is api.telegram.org).
+const TG_API_BASE = process.env.TELEGRAM_API_BASE || 'https://api.telegram.org';
 // Lead auto-reply email via Resend (https://resend.com). Optional: when
 // RESEND_API_KEY is not set the auto-reply is a logged no-op and lead intake
 // works exactly as before. probcapital.com is already a verified sending
@@ -95,8 +98,22 @@ function sendJson(res, code, obj) {
 }
 
 function esc(s) {
-  return String(s == null ? '' : s).slice(0, 2000)
+  return safeStr(s).slice(0, 2000)
     .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+// String() that cannot throw: a JSON field can shadow toString
+// ({"toString":null}), which makes String(value) raise a TypeError.
+function safeStr(v) {
+  try { return String(v == null ? '' : v); } catch { return ''; }
+}
+
+// Scalar form fields accept strings/numbers/booleans only. Anything
+// else a client sends (objects, arrays) coerces to '' and lands in the
+// normal validation below, instead of being stored as '[object Object]'
+// or throwing inside String() (see safeStr).
+function strField(v) {
+  return (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') ? String(v) : '';
 }
 
 async function notifyTelegram(lead) {
@@ -124,9 +141,15 @@ async function notifyTelegram(lead) {
   // text so the notification is shortened, never silently dropped. Raw
   // '<' can never appear (intake esc), so a cut entity stays inert text.
   if (text.length > 4000) text = text.slice(0, 4000) + '…';
+  // Hard 3s ceiling: notifyTelegram runs in the background (handleLead
+  // answers the form first), but a hung Telegram endpoint must not pile
+  // up dangling sockets either.
+  const ctl = new AbortController();
+  const t = setTimeout(() => ctl.abort(), 3000);
   try {
-    const r = await fetch('https://api.telegram.org/bot' + TG_TOKEN + '/sendMessage', {
+    const r = await fetch(TG_API_BASE + '/bot' + TG_TOKEN + '/sendMessage', {
       method: 'POST',
+      signal: ctl.signal,
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ chat_id: TG_CHAT, text, parse_mode: 'HTML' })
     });
@@ -135,6 +158,8 @@ async function notifyTelegram(lead) {
   } catch (e) {
     console.error('telegram notify failed:', e.message);
     return false;
+  } finally {
+    clearTimeout(t);
   }
 }
 
@@ -213,7 +238,11 @@ function autoreplyRecipient(lead) {
   if (lead.type === 'blueprint') {
     if (EMAIL_RE.test(lead.contact || '')) return lead.contact;
     const owner = lead.config && lead.config.ownerEmail;
-    if (owner && EMAIL_RE.test(String(owner))) return String(owner);
+    // Cap before the regex: config is client-shaped and otherwise
+    // unbounded (the rest of the body is capped at 64KB), and no real
+    // email exceeds the 254-char SMTP limit anyway.
+    const ownerStr = safeStr(owner);
+    if (ownerStr && ownerStr.length <= 254 && EMAIL_RE.test(ownerStr)) return ownerStr;
     return null;
   }
   return EMAIL_RE.test(lead.email || '') ? lead.email : null;
@@ -271,42 +300,75 @@ function handleLead(req, res, ip) {
   });
   req.on('end', async () => {
     if (tooBig) return;
-    let body;
-    try { body = JSON.parse(raw || '{}'); } catch { return sendJson(res, 400, { ok: false, error: 'bad_json' }); }
-    // Honeypot: bots fill the hidden "website" field. Pretend success.
-    if (body.website) return sendJson(res, 200, { ok: true });
-    if (rateLimited(ip) || globalRateLimited()) return sendJson(res, 429, { ok: false, error: 'rate_limited' });
-
-    const type = body.type === 'blueprint' ? 'blueprint' : 'lead';
-    const lead = { type, ts: new Date().toISOString(), ip };
-    if (type === 'blueprint') {
-      lead.name = esc(body.name); lead.contact = esc(body.contact);
-      lead.brief = esc(body.brief); lead.config = body.config || null;
-      if (!lead.name || !lead.contact) return sendJson(res, 422, { ok: false, error: 'missing_fields' });
-    } else {
-      lead.name = esc(body.name); lead.email = esc(body.email);
-      lead.company = esc(body.company); lead.traders = esc(body.traders);
-      lead.interest = esc(body.interest);
-      // Optional free-text from the form: hard-capped at 1000 chars before
-      // escaping (esc() also neutralises HTML for the Telegram HTML parse
-      // mode and the stored record), same posture as every other field.
-      lead.message = esc(String(body.message == null ? '' : body.message).slice(0, 1000));
-      if (!lead.name || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(lead.email || '')) {
-        return sendJson(res, 422, { ok: false, error: 'missing_fields' });
-      }
-    }
+    // Last-resort guard: nothing in intake may take the process down.
+    // An unexpected throw becomes a logged 500, never a crash.
     try {
-      fs.mkdirSync(DATA_DIR, { recursive: true });
-      fs.appendFileSync(LEADS_FILE, JSON.stringify(lead) + '\n');
+      let body;
+      try { body = JSON.parse(raw || '{}'); } catch (e) {
+        // Deep nesting can make JSON.parse itself throw RangeError on
+        // some engines: well-formed JSON refused for depth gets its own
+        // label instead of 'bad_json'.
+        if (e instanceof RangeError) return sendJson(res, 400, { ok: false, error: 'json_too_deep' });
+        return sendJson(res, 400, { ok: false, error: 'bad_json' });
+      }
+      // JSON.parse accepts ANY JSON value, not just objects. `null`
+      // (alone among the scalars) crashed this handler on the first
+      // property access (body.website): a TypeError inside this async
+      // callback is an unhandled rejection and takes the whole process
+      // down. Normalise every non-object body to {} so it flows into
+      // the normal 422 validation below instead.
+      if (body === null || typeof body !== 'object' || Array.isArray(body)) body = {};
+      // Honeypot: bots fill the hidden "website" field. Pretend success.
+      if (body.website) return sendJson(res, 200, { ok: true });
+      if (rateLimited(ip) || globalRateLimited()) return sendJson(res, 429, { ok: false, error: 'rate_limited' });
+      // A well-formed body can still be nested too deeply to
+      // re-serialise into the stored lead record (JSON.stringify throws
+      // RangeError) — reject it with the depth label, not a misleading
+      // store_failed 500. This runs AFTER the honeypot and rate limit
+      // on purpose: the synchronous re-serialisation is the expensive
+      // step, so abusive deep bodies must consume rate budget first
+      // and bot bodies keep their pretend-success answer.
+      try { JSON.stringify(body); } catch { return sendJson(res, 400, { ok: false, error: 'json_too_deep' }); }
+
+      const type = body.type === 'blueprint' ? 'blueprint' : 'lead';
+      const lead = { type, ts: new Date().toISOString(), ip };
+      if (type === 'blueprint') {
+        lead.name = esc(strField(body.name)); lead.contact = esc(strField(body.contact));
+        lead.brief = esc(strField(body.brief)); lead.config = body.config || null;
+        if (!lead.name || !lead.contact) return sendJson(res, 422, { ok: false, error: 'missing_fields' });
+      } else {
+        lead.name = esc(strField(body.name)); lead.email = esc(strField(body.email));
+        lead.company = esc(strField(body.company)); lead.traders = esc(strField(body.traders));
+        lead.interest = esc(strField(body.interest));
+        // Optional free-text from the form: hard-capped at 1000 chars before
+        // escaping (esc() also neutralises HTML for the Telegram HTML parse
+        // mode and the stored record), same posture as every other field.
+        lead.message = esc(strField(body.message).slice(0, 1000));
+        if (!lead.name || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(lead.email || '')) {
+          return sendJson(res, 422, { ok: false, error: 'missing_fields' });
+        }
+      }
+      try {
+        fs.mkdirSync(DATA_DIR, { recursive: true });
+        fs.appendFileSync(LEADS_FILE, JSON.stringify(lead) + '\n');
+      } catch (e) {
+        console.error('lead store failed:', e.message);
+        return sendJson(res, 500, { ok: false, error: 'store_failed' });
+      }
+      console.log('lead stored:', type, lead.email || lead.contact);
+      // Answer the form FIRST: notifications must never delay or fail
+      // the submission. Telegram runs in the background (and carries
+      // its own 3s abort inside notifyTelegram); the auto-reply was
+      // already fire-and-forget.
+      sendJson(res, 200, { ok: true });
+      notifyTelegram(lead)
+        .then(sent => console.log('lead telegram notified:', sent))
+        .catch(e => console.error('telegram notify crashed:', e.message));
+      sendAutoreply(lead).catch(e => console.error('autoreply crashed:', e.message));
     } catch (e) {
-      console.error('lead store failed:', e.message);
-      return sendJson(res, 500, { ok: false, error: 'store_failed' });
+      console.error('lead intake crashed:', e.message);
+      if (!res.headersSent) sendJson(res, 500, { ok: false, error: 'internal' });
     }
-    lead.telegram = await notifyTelegram(lead);
-    console.log('lead stored:', type, lead.email || lead.contact, 'tg:', lead.telegram);
-    // Auto-reply to the lead: fire-and-forget, never blocks or fails intake.
-    sendAutoreply(lead).catch(e => console.error('autoreply crashed:', e.message));
-    return sendJson(res, 200, { ok: true });
   });
 }
 
@@ -541,7 +603,11 @@ const server = http.createServer((req, res) => {
   // Falls back to the socket address when no XFF is present.
   const xffEntries = (req.headers['x-forwarded-for'] || '').toString().split(',').map(s => s.trim()).filter(Boolean);
   const ip = xffEntries.length > 0 ? xffEntries[xffEntries.length - 1] : (req.socket.remoteAddress || '');
-  const url = new URL(req.url, 'http://localhost');
+  // A request target of '//' (or '///') makes new URL throw — uncaught
+  // here, that ends the process. Refuse the request instead.
+  let url;
+  try { url = new URL(req.url, 'http://localhost'); }
+  catch { return sendJson(res, 400, { ok: false, error: 'bad_request' }); }
   if (url.pathname === '/health') return sendJson(res, 200, { ok: true });
   if (url.pathname === '/status.json') {
     // Same request-time checks as the page, in machine-readable form.

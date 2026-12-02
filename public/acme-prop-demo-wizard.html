@@ -370,8 +370,6 @@
               <div class="field"><label for="maxLoss">Maximum drawdown</label><div class="input-wrap"><input class="has-suffix" id="maxLoss" type="number" min="2" max="25" value="10"><span class="suffix">%</span></div></div>
               <div class="field span-2"><div class="toggle-row">
                 <div class="toggle-item"><div class="toggle-copy"><strong>55% consistency rule</strong><small>The best day must not exceed 55% of the profit target</small></div><button class="toggle on" data-toggle="consistency" aria-label="55% consistency rule" aria-pressed="true" type="button"></button></div>
-                <div class="toggle-item"><div class="toggle-copy"><strong>News trading</strong><small>Allow traders to open positions during news events</small></div><button class="toggle" data-toggle="news" aria-label="News trading" aria-pressed="false" type="button"></button></div>
-                <div class="toggle-item"><div class="toggle-copy"><strong>Weekend holding</strong><small>Allow positions to remain open after Friday</small></div><button class="toggle" data-toggle="weekend" aria-label="Weekend holding" aria-pressed="false" type="button"></button></div>
                 <div class="toggle-item"><div class="toggle-copy"><strong>Evidence-backed appeals</strong><small>Traders see the quote, timestamp, and rule behind a breach</small></div><button class="toggle on" data-toggle="appeal" aria-label="Evidence-backed appeals" aria-pressed="true" type="button"></button></div>
               </div></div>
             </div>
@@ -466,8 +464,6 @@
           </div>
           <div class="rules-preview">
             <span class="rule-chip on" id="consistencyPreview">Consistency 55%</span>
-            <span class="rule-chip" id="newsPreview">News: off</span>
-            <span class="rule-chip" id="weekendPreview">Weekend: off</span>
             <span class="rule-chip on" id="appealPreview">Appeals: on</span>
           </div>
         </div>
@@ -495,7 +491,7 @@
       var defaults = {
         step: 0, brandName: 'Acme Prop', domain: 'acmeprop.com', color: '#21c884', tone: 'Premium',
         accountSize: 50000, model: '1-Step', fee: 349, target: 10, split: 90,
-        dailyLoss: 5, maxLoss: 10, consistency: true, news: false, weekend: false, appeal: true,
+        dailyLoss: 5, maxLoss: 10, consistency: true, appeal: true,
         platform: 'Proprietary terminal', plan: 'Launch', monthly: 1490,
         payments: ['Crypto'], languages: ['EN'],
         legalName: '', jurisdiction: '', ownerEmail: '', kycProvider: 'Built-in verification'
@@ -555,8 +551,7 @@
           '<div class="summary-block"><span>Flagship program</span><strong>' + money(state.accountSize) + ' · ' + esc(state.model) + '<br>' + money(state.fee) + ' challenge fee</strong></div>' +
           '<div class="summary-block"><span>Risk</span><strong>' + esc(rules) + '<br>' + state.split + '% profit split</strong></div>' +
           '<div class="summary-block"><span>Infrastructure</span><strong>' + esc(state.platform) + '<br>KYC: ' + esc(state.kycProvider) + '</strong></div>' +
-          '<div class="summary-block"><span>Company</span><strong>' + esc(state.legalName || 'Not completed') + '<br>' + esc(state.ownerEmail || 'Contact not provided') + '</strong></div>' +
-          '<div class="summary-block"><span>Trader rules</span><strong>' + (state.news ? 'News trading enabled' : 'News trading disabled') + '<br>' + (state.weekend ? 'Weekend holding enabled' : 'Weekend holding disabled') + '</strong></div>';
+          '<div class="summary-block"><span>Company</span><strong>' + esc(state.legalName || 'Not completed') + '<br>' + esc(state.ownerEmail || 'Contact not provided') + '</strong></div>';
         document.getElementById('launchBrand').textContent = state.brandName.trim() || 'Your firm';
         document.getElementById('costMain').textContent = '$6,000 + ' + money(state.monthly) + '/mo';
         document.getElementById('planBadge').textContent = state.plan.toUpperCase();
@@ -578,11 +573,29 @@
         document.getElementById('targetPreview').textContent = 'target ' + money(state.accountSize * state.target / 100);
         document.getElementById('dailyPreview').textContent = money(state.accountSize * state.dailyLoss / 100);
         document.getElementById('maxLossPreview').textContent = money(state.accountSize * state.maxLoss / 100);
-        [['consistencyPreview', state.consistency, 'Consistency 55%', 'Consistency: off'], ['newsPreview', state.news, 'News: on', 'News: off'], ['weekendPreview', state.weekend, 'Weekend: on', 'Weekend: off'], ['appealPreview', state.appeal, 'Appeals: on', 'Appeals: off']].forEach(function(item){ var el=document.getElementById(item[0]); el.textContent=item[1]?item[2]:item[3]; el.classList.toggle('on',item[1]); });
+        [['consistencyPreview', state.consistency, 'Consistency 55%', 'Consistency: off'], ['appealPreview', state.appeal, 'Appeals: on', 'Appeals: off']].forEach(function(item){ var el=document.getElementById(item[0]); el.textContent=item[1]?item[2]:item[3]; el.classList.toggle('on',item[1]); });
         document.getElementById('platformPreview').textContent = state.platform + ' · ' + state.plan;
         document.getElementById('kycPreview').textContent = state.kycProvider;
         document.getElementById('paymentsPreview').textContent = selectedText(state.payments);
         document.getElementById('languagesPreview').textContent = selectedText(state.languages);
+        // Keep the checkout button's label honest once orders exist in
+        // this session: it promises a reopen only while the current
+        // form would send a request that is already in the
+        // created-orders map; a changed configuration places a new
+        // order, and the label must say so.
+        var cBtn = document.getElementById('checkoutBtn');
+        if (cBtn && cBtn.__checkoutOrders && !cBtn.disabled) {
+          var bpN = document.getElementById('bpName').value.trim();
+          var bpC = document.getElementById('bpContact').value.trim();
+          var emRe = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+          var ownE = (state.ownerEmail || '').trim();
+          var ct = emRe.test(bpC) ? bpC : (ownE || bpC);
+          var pl = Object.assign({ setup: 6000, currency: 'USD' }, state); delete pl.step;
+          pl.ownerEmail = ct;
+          var fpNow = JSON.stringify({ name: bpN || state.legalName, contact: ct, config: pl });
+          cBtn.textContent = Object.prototype.hasOwnProperty.call(cBtn.__checkoutOrders, fpNow)
+            ? 'Invoice created — reopen checkout' : 'Proceed to secure checkout';
+        }
       }
       function bindInput(id, key, numeric) {
         document.getElementById(id).addEventListener('input', function(e){
@@ -594,6 +607,10 @@
       bindInput('brandName','brandName',false); bindInput('domain','domain',false); bindInput('fee','fee',true);
       bindInput('target','target',true); bindInput('split','split',true); bindInput('dailyLoss','dailyLoss',true); bindInput('maxLoss','maxLoss',true);
       ['legalName','jurisdiction','ownerEmail'].forEach(function(id){ bindInput(id,id,false); });
+      // The blueprint contact fields feed the checkout fingerprint but
+      // are not state-bound; re-render on their edits too, so the
+      // checkout button label (reopen vs new order) never goes stale.
+      ['bpName','bpContact'].forEach(function(id){ var el=document.getElementById(id); if (el) el.addEventListener('input', renderPreview); });
 
       document.querySelectorAll('[data-choice]').forEach(function(group){
         group.addEventListener('click', function(e){
@@ -694,13 +711,80 @@
       // the price from the plan server-side; the totals shown here are
       // display only. The free blueprint flow above stays untouched.
       document.getElementById('checkoutBtn').addEventListener('click', function(){
-        if (!validateAll()) return;
         var bpName = document.getElementById('bpName').value.trim();
         var bpContact = document.getElementById('bpContact').value.trim();
+        // Build the request FIRST: name, the gate-derived contact and
+        // the payload are pure functions of the current form, and the
+        // duplicate guard below keys on exactly what would be sent.
         var name = bpName || state.legalName;
         var emailRe = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
         var ownerEmail = (state.ownerEmail || '').trim();
         var contact = emailRe.test(bpContact) ? bpContact : (ownerEmail || bpContact);
+        var payload = Object.assign({ setup: 6000, currency: 'USD' }, state); delete payload.step;
+        // The intake derives the operative owner email from config.ownerEmail
+        // first and rejects a non-email there — so config must carry the
+        // gate-approved email (contact), never the raw Step-2 value, which
+        // the form explicitly allows to be a Telegram handle or t.me link.
+        payload.ownerEmail = contact;
+        // Reopen, never re-create: the fetch path below records every
+        // created order on the button element as a map
+        // (__checkoutOrders: fingerprint -> invoiceUrl). The fingerprint
+        // covers the exact request body — name, contact and payload —
+        // so two different raw form states that would send the SAME
+        // request (e.g. the email typed in the blueprint contact vs in
+        // Step 2) share one fingerprint, and one that would send a
+        // different request never collides. A repeat click whose
+        // fingerprint is already in the map only reopens that order's
+        // invoice — a second POST would create a duplicate request
+        // (and a second invoice) for the same firm. A request that is
+        // NOT in the map falls through and places as new, so a
+        // corrected order is never trapped by an earlier one, and
+        // going back to an earlier configuration reopens ITS invoice
+        // instead of duplicating it. This guard runs BEFORE
+        // validateAll() on purpose: a buyer who already created an
+        // order and then edits or clears a required field while
+        // exploring must still be able to reopen their invoice without
+        // first re-validating the whole form. (After a full Reset no
+        // fingerprint can match — every recorded order had a legal
+        // name and Reset empties it — so the preserved #checkoutDone
+        // link below is the way back in that case.)
+        var checkoutBtnEl = document.getElementById('checkoutBtn');
+        var clickFingerprint = JSON.stringify({ name: name, contact: contact, config: payload });
+        var createdOrders = checkoutBtnEl && checkoutBtnEl.__checkoutOrders;
+        if (createdOrders && Object.prototype.hasOwnProperty.call(createdOrders, clickFingerprint)) {
+          var createdUrl = createdOrders[clickFingerprint];
+          // Sync the result block to THIS order before anything else:
+          // after A→B→A it would otherwise still show B's link while
+          // the button reopens A, and a buyer whose popup was blocked
+          // could pay the wrong invoice. Map values only ever hold a
+          // validated https plisio.net URL or null (see the success
+          // path), so linking createdUrl here is safe.
+          var doneEl = document.getElementById('checkoutDone');
+          if (doneEl) {
+            doneEl.hidden = false;
+            doneEl.textContent = '';
+            if (createdUrl) {
+              doneEl.appendChild(document.createTextNode('Your invoice is ready: '));
+              var payLink = document.createElement('a');
+              payLink.href = createdUrl;
+              payLink.target = '_blank';
+              payLink.rel = 'noopener';
+              payLink.textContent = 'open the Plisio payment page';
+              doneEl.appendChild(payLink);
+              doneEl.appendChild(document.createTextNode('. We also emailed the link to you. Your firm is created automatically once the payment confirms.'));
+            } else {
+              doneEl.textContent = 'Your request is saved — please use the invoice link we emailed you, or reply to it and we will re-issue the invoice.';
+            }
+          }
+          if (createdUrl) {
+            window.open(createdUrl, '_blank', 'noopener');
+            showToast('Invoice already created — reopening the payment page');
+          } else {
+            showToast('Your request is already saved — use the invoice link we emailed you');
+          }
+          return;
+        }
+        if (!validateAll()) return;
         var emailOk = emailRe.test(contact);
         var note = document.getElementById('checkoutNote');
         if (!contact || !emailOk) {
@@ -710,20 +794,30 @@
         }
         var btn = document.getElementById('checkoutBtn');
         btn.disabled = true; btn.textContent = 'Creating your invoice…';
-        var payload = Object.assign({ setup: 6000, currency: 'USD' }, state); delete payload.step;
-        // The intake derives the operative owner email from config.ownerEmail
-        // first and rejects a non-email there — so config must carry the
-        // gate-approved email (contact), never the raw Step-2 value, which
-        // the form explicitly allows to be a Telegram handle or t.me link.
-        payload.ownerEmail = contact;
+        // Lock Reset while the request is in flight: resetting mid-flight
+        // would let a second checkout race the first one's response.
+        var resetBtn = document.getElementById('resetBtn');
+        if (resetBtn) resetBtn.disabled = true;
         fetch('https://app.probcapital.com/api/saas/requests', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ name: name, contact: contact, config: payload, website: '' })
         }).then(function(r){
-          return r.json().then(function(data){ return { ok: r.ok, data: data }; });
+          // Stamp BEFORE parsing the body: an OK status means the
+          // request exists server-side even when the body comes back
+          // empty or unparseable. A json() rejection must not fall into
+          // the retry path unstamped — the next click would create a
+          // duplicate request.
+          if (r.ok) {
+            if (!btn.__checkoutOrders) btn.__checkoutOrders = {};
+            btn.__checkoutOrders[clickFingerprint] = null;
+          }
+          return r.json().then(
+            function(data){ return { ok: r.ok, data: data }; },
+            function(){ return { ok: r.ok, data: {} }; }
+          );
         }).then(function(result){
-          if (!result.ok || !result.data.invoiceUrl) throw new Error('checkout failed');
+          if (!result.ok) throw new Error('checkout failed');
           var done = document.getElementById('checkoutDone');
           done.hidden = false;
           // Build the result with DOM APIs (never innerHTML with a
@@ -733,6 +827,13 @@
             var parsedUrl = new URL(result.data.invoiceUrl);
             if (parsedUrl.protocol === 'https:' && (parsedUrl.hostname === 'plisio.net' || parsedUrl.hostname.endsWith('.plisio.net'))) invoiceUrl = parsedUrl.href;
           } catch (e) { invoiceUrl = null; }
+          // The platform answered OK, so the request exists server-side
+          // even if the invoice link came back missing or unusable:
+          // stamp the button either way, so a repeat click can never
+          // create a duplicate request — it reopens the invoice (or
+          // points at the emailed copy) instead of posting again.
+          if (!btn.__checkoutOrders) btn.__checkoutOrders = {};
+          btn.__checkoutOrders[clickFingerprint] = invoiceUrl;
           done.textContent = '';
           if (invoiceUrl) {
             done.appendChild(document.createTextNode('Your invoice is ready: '));
@@ -747,10 +848,16 @@
           } else {
             done.textContent = 'Your request is saved, but the payment link looks wrong — please use the copy we emailed you, or reply to it and we will re-issue the invoice.';
           }
-          btn.textContent = 'Invoice created — reopen checkout';
+          // Label via renderPreview, not unconditionally: the form
+          // may have changed while the request was in flight, and the
+          // button must promise a reopen only when the CURRENT form
+          // still maps to a created order.
           btn.disabled = false;
+          renderPreview();
+          if (resetBtn) resetBtn.disabled = false;
         }).catch(function(){
           btn.disabled = false; btn.textContent = 'Proceed to secure checkout';
+          if (resetBtn) resetBtn.disabled = false;
           note.textContent = 'Checkout is unavailable right now — please send the blueprint above instead and our team will invoice you manually.';
           showToast('Checkout unavailable — the blueprint still works');
         });
@@ -765,6 +872,18 @@
         document.querySelectorAll('[data-multi]').forEach(function(group){ var key=group.getAttribute('data-multi'); group.querySelectorAll('.choice').forEach(function(b){ b.classList.toggle('active', state[key].indexOf(b.getAttribute('data-value')) !== -1); }); });
         document.querySelectorAll('.toggle').forEach(function(b){ var on=state[b.getAttribute('data-toggle')]; b.classList.toggle('on',on); b.setAttribute('aria-pressed',String(on)); });
         document.querySelectorAll('.color-choice').forEach(function(b){ b.classList.toggle('active', b.getAttribute('data-color')===state.color); });
+        // The created-orders map on #checkoutBtn is deliberately NOT
+        // cleared here: a created provisioning request exists
+        // server-side no matter what the local form does, and clearing
+        // the map would let Reset reopen the duplicate-creation path.
+        // (Reset is also disabled while a checkout request is in
+        // flight.) For the same reason the result block stays visible
+        // when it carries a created invoice link — Reset must not take
+        // the buyer's only on-page copy of the link away.
+        var cBtn = document.getElementById('checkoutBtn');
+        var hasOrders = cBtn && cBtn.__checkoutOrders && Object.keys(cBtn.__checkoutOrders).length > 0;
+        var cDone = document.getElementById('checkoutDone');
+        if (cDone && !hasOrders) { cDone.hidden = true; cDone.textContent = ''; }
         renderPreview(); go(0); showToast('Settings reset');
       });
       renderPreview(); go(0);

@@ -20,3 +20,22 @@ ProbCapital SaaS sales landing (white-label prop firm platform) + lead intake.
   behind a figure yet.
 
 Run locally: `PORT=3000 node server.js`.
+
+Tests: `npm test` runs both harnesses — the wizard checkout gate/payload
+contract (`tests/checkout-gate.harness.mjs`) and the lead-intake scenarios
+(`tests/lead-intake.harness.mjs`, boots the real server on a scratch port).
+
+Telegram notifications are sent in the background after the lead is stored
+and the form has been answered; `TELEGRAM_API_BASE` overrides the Telegram
+API base URL (default `https://api.telegram.org`, used by the test harness
+to point notifications at a local stub).
+
+## White-label pilot — scope limit
+
+This landing supports **one accompanied white-label pilot** run by the
+ProbCapital team. It is not a self-serve onboarding surface: firms are not
+connected without the team operating the launch. Precondition for the
+pilot: **two isolated prop firms** on the platform. See
+[docs/PILOT.md](docs/PILOT.md) for the scope and the honest isolation
+boundary — what this repository does and does not prove about firm
+isolation.

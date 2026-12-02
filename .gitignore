@@ -1,3 +1,8 @@
 data/
 node_modules/
 push_to_github.py
+.env*
+vercel-env*.txt
+*-ready.txt
+*.pem
+*.key

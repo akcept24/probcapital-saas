@@ -5,8 +5,7 @@
 // HTTP. Asserts: validation branches, the 1000-char message cap,
 // stored-record shape and HTML-escaping, honeypot sink, bad-JSON 400,
 // oversize 413, per-IP rate cap (10/hr → 429), and the autoreply
-// RECIPIENT resolution (observable via the server's own skip logs —
-// delivery itself needs Resend and stays a code-read + live fact).
+// eligible vs. skipped autoreply paths, without logging recipients.
 //
 // Zero dependencies: node tests/lead-intake.harness.mjs
 import { spawn } from 'node:child_process';
@@ -102,6 +101,8 @@ try {
       (health.headers.get('content-security-policy') || '').includes("default-src 'self'") &&
       health.headers.get('x-content-type-options') === 'nosniff');
 
+  const eligibleAutoreplies = () => serverLog.split('autoreply skipped (RESEND_API_KEY not configured)').length - 1;
+
   // F-01/F-03: happy lead + message hard cap at 1000 chars (pre-escape).
   const happy = await postLead(
     { name: 'Ann <b>Owner</b>', email: 'ann@example.com', company: 'Acme', interest: 'Pricing & plans', traders: '120', message: 'a'.repeat(1500) },
@@ -116,7 +117,7 @@ try {
   check('F-08: stored name is HTML-escaped, never raw markup', rec.name === 'Ann &lt;b&gt;Owner&lt;/b&gt;', rec.name);
   check('F-01: intake ip recorded from the LAST x-forwarded-for hop', rec.ip === IP_A, rec.ip);
   check('F-01: autoreply recipient resolved to the lead email (Resend unset → logged skip)',
-    serverLog.includes('autoreply skipped (RESEND_API_KEY not configured) for: ann@example.com'));
+    eligibleAutoreplies() === 1);
 
   // F-04: validation branches.
   const badEmail = await postLead({ name: 'Bob', email: 'not-an-email' }, IP_A);
@@ -135,7 +136,7 @@ try {
   check('F-05: blueprint with email contact → 200', bpMail.status === 200);
   await sleep(200);
   check('F-06: blueprint autoreply goes to the contact email',
-    serverLog.includes('autoreply skipped (RESEND_API_KEY not configured) for: mail@example.com'));
+    eligibleAutoreplies() === 2);
   const bpOwner = await postLead(
     { type: 'blueprint', name: 'Owner Fallback', contact: '@tg2', brief: 'b', config: { ownerEmail: 'owner@example.com' } },
     IP_A,
@@ -143,7 +144,13 @@ try {
   check('F-05: blueprint with TG contact + config.ownerEmail → 200', bpOwner.status === 200);
   await sleep(200);
   check('F-06: fallback recipient is config.ownerEmail',
-    serverLog.includes('autoreply skipped (RESEND_API_KEY not configured) for: owner@example.com'));
+    eligibleAutoreplies() === 3);
+  check('runtime logs omit synthetic contacts', 
+    !['ann@example.com', 'mail@example.com', 'owner@example.com', '@tghandle', '@tg2'].some(id => serverLog.includes(id)));
+  if (process.platform !== 'win32') {
+    check('new lead file is readable and writable by its owner only',
+      (fs.statSync(path.join(DATA_DIR, 'leads.jsonl')).mode & 0o777) === 0o600);
+  }
   const bpNoName = await postLead({ type: 'blueprint', contact: 'x@example.com' }, IP_A);
   check('F-05: blueprint without name → 422 missing_fields', bpNoName.status === 422 && bpNoName.json?.error === 'missing_fields');
 

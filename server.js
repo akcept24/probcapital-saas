@@ -34,30 +34,8 @@ const MIME = {
   '.txt': 'text/plain; charset=utf-8'
 };
 
-// Simple in-memory rate limit: max 10 submissions per IP per hour.
-const hits = new Map();
-function rateLimited(ip) {
-  const now = Date.now();
-  const arr = (hits.get(ip) || []).filter(t => now - t < 3600e3);
-  arr.push(now);
-  hits.set(ip, arr);
-  return arr.length > 10;
-}
-
-// Global circuit breaker: per-IP keying alone is defeated by senders
-// behind rotating egress IPs (each request arrives under a fresh last
-// XFF hop), and the in-memory map resets on every deploy. A B2B landing
-// never receives 60 genuine leads in an hour, so a global cap costs
-// nothing and bounds Telegram/CRM spam floods (and, once RESEND_API_KEY
-// is set, auto-reply relay abuse) no matter how the sender rotates IPs.
-const GLOBAL_LEAD_CAP_PER_HOUR = 60;
-let globalHits = [];
-function globalRateLimited() {
-  const now = Date.now();
-  globalHits = globalHits.filter(t => now - t < 3600e3);
-  globalHits.push(now);
-  return globalHits.length > GLOBAL_LEAD_CAP_PER_HOUR;
-}
+const { createLeadLimiter } = require('./lead-quota');
+const leadRateLimited = createLeadLimiter();
 
 // Security headers applied to every response (set centrally in the request
 // handler below via res.setHeader, so static files, API JSON, /status and
@@ -153,10 +131,11 @@ async function notifyTelegram(lead) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ chat_id: TG_CHAT, text, parse_mode: 'HTML' })
     });
-    if (!r.ok) console.error('telegram notify rejected:', r.status, (await r.text()).slice(0, 200));
+    if (r.body) await r.body.cancel().catch(() => {});
+    if (!r.ok) console.error('telegram notify rejected:', r.status);
     return r.ok;
   } catch (e) {
-    console.error('telegram notify failed:', e.message);
+    console.error('telegram notify failed');
     return false;
   } finally {
     clearTimeout(t);
@@ -251,36 +230,38 @@ function autoreplyRecipient(lead) {
 async function sendAutoreply(lead) {
   const to = autoreplyRecipient(lead);
   if (!to) {
-    console.log('autoreply skipped (no email address):', lead.type, lead.email || lead.contact || '—');
+    console.log('autoreply skipped (no email address):', lead.type);
     return false;
   }
   if (!RESEND_API_KEY) {
-    console.log('autoreply skipped (RESEND_API_KEY not configured) for:', to);
+    console.log('autoreply skipped (RESEND_API_KEY not configured)');
     return false;
   }
   const { subject, text, html } = buildAutoreply(lead);
   const payload = { from: AUTOREPLY_FROM, to: [to], subject, text, html };
   if (AUTOREPLY_REPLY_TO) payload.reply_to = AUTOREPLY_REPLY_TO;
+  const ctl = new AbortController();
+  const t = setTimeout(() => ctl.abort(), 10000);
   try {
-    const ctl = new AbortController();
-    const t = setTimeout(() => ctl.abort(), 10000);
     const r = await fetch('https://api.resend.com/emails', {
       method: 'POST',
       signal: ctl.signal,
       headers: { 'Authorization': 'Bearer ' + RESEND_API_KEY, 'Content-Type': 'application/json', 'User-Agent': 'ProbCapital-SaaS/1.0 (+https://saas.probcapital.com)' },
       body: JSON.stringify(payload)
     });
-    clearTimeout(t);
     if (!r.ok) {
-      console.error('autoreply rejected:', r.status, (await r.text()).slice(0, 200), 'to:', to);
+      if (r.body) await r.body.cancel().catch(() => {});
+      console.error('autoreply rejected:', r.status);
       return false;
     }
-    const data = await r.json().catch(() => ({}));
-    console.log('autoreply sent to:', to, 'id:', data.id || '—');
+    if (r.body) await r.body.cancel().catch(() => {});
+    console.log('autoreply sent');
     return true;
   } catch (e) {
-    console.error('autoreply failed:', e.message, 'to:', to);
+    console.error('autoreply failed');
     return false;
+  } finally {
+    clearTimeout(t);
   }
 }
 
@@ -320,7 +301,7 @@ function handleLead(req, res, ip) {
       if (body === null || typeof body !== 'object' || Array.isArray(body)) body = {};
       // Honeypot: bots fill the hidden "website" field. Pretend success.
       if (body.website) return sendJson(res, 200, { ok: true });
-      if (rateLimited(ip) || globalRateLimited()) return sendJson(res, 429, { ok: false, error: 'rate_limited' });
+      if (leadRateLimited(ip)) return sendJson(res, 429, { ok: false, error: 'rate_limited' });
       // A well-formed body can still be nested too deeply to
       // re-serialise into the stored lead record (JSON.stringify throws
       // RangeError) — reject it with the depth label, not a misleading
@@ -349,13 +330,13 @@ function handleLead(req, res, ip) {
         }
       }
       try {
-        fs.mkdirSync(DATA_DIR, { recursive: true });
-        fs.appendFileSync(LEADS_FILE, JSON.stringify(lead) + '\n');
+        fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
+        fs.appendFileSync(LEADS_FILE, JSON.stringify(lead) + '\n', { mode: 0o600 });
       } catch (e) {
         console.error('lead store failed:', e.message);
         return sendJson(res, 500, { ok: false, error: 'store_failed' });
       }
-      console.log('lead stored:', type, lead.email || lead.contact);
+      console.log('lead stored:', type);
       // Answer the form FIRST: notifications must never delay or fail
       // the submission. Telegram runs in the background (and carries
       // its own 3s abort inside notifyTelegram); the auto-reply was
@@ -644,12 +625,12 @@ const server = http.createServer((req, res) => {
   if (exists && req.method === 'GET' && path.extname(file).toLowerCase() === '.html') {
     // Lightweight page-view log (no cookies, no fingerprinting): day counts per page.
     try {
-      fs.mkdirSync(DATA_DIR, { recursive: true });
+      fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
       fs.appendFile(path.join(DATA_DIR, 'views.jsonl'), JSON.stringify({
         ts: new Date().toISOString(), path: url.pathname,
         ref: (req.headers.referer || '').slice(0, 200) || null,
         ua: (req.headers['user-agent'] || '').slice(0, 120)
-      }) + '\n', () => {});
+      }) + '\n', { mode: 0o600 }, () => {});
     } catch { /* never block the page on logging */ }
   }
   if (!exists) {
